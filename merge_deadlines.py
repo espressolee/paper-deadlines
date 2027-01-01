@@ -43,14 +43,15 @@ def fetch(code, retries=3):
             time.sleep(2 * (a + 1))
 
 
-def vevents(text):
+def components(text, name):
     lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    begin, end = f"BEGIN:{name}", f"END:{name}"
     blocks, cur = [], None
     for ln in lines:
         u = ln.upper()
-        if u == "BEGIN:VEVENT":
+        if u == begin:
             cur = [ln]
-        elif u == "END:VEVENT":
+        elif u == end:
             if cur is not None:
                 cur.append(ln); blocks.append(cur); cur = None
         elif cur is not None:
@@ -66,6 +67,74 @@ def unfold(block):
         else:
             out.append(ln)
     return out
+
+
+def content_line(line):
+    """Split a content line at unquoted parameter and value separators."""
+    fields, start = [], 0
+    for m in re.finditer(r'"[^"]*"|[;:]', line):
+        if m[0] in (";", ":"):
+            fields.append(line[start:m.start()])
+            start = m.end()
+            if m[0] == ":":
+                return fields, line[start:]
+    return [], ""
+
+
+def event_tzids(uf):
+    for line in uf:
+        fields, _ = content_line(line)
+        for param in fields[1:]:
+            name, _, value = param.partition("=")
+            if name.upper() == "TZID":
+                value = value.strip('"')
+                if value:
+                    yield value
+
+
+def timezone_blocks(text):
+    zones = {}
+    for block in components(text, "VTIMEZONE"):
+        uf = unfold(block)
+        # Don't copy a broken block that swallowed another calendar component.
+        boundaries = [line.upper() for line in uf[1:-1] if line.upper().startswith(("BEGIN:", "END:"))]
+        if not boundaries or len(boundaries) % 2 or any(
+            begin not in ("BEGIN:STANDARD", "BEGIN:DAYLIGHT") or end != "END:" + begin[6:]
+            for begin, end in zip(boundaries[::2], boundaries[1::2])
+        ):
+            continue
+        tzids = []
+        for line in uf[1:-1]:
+            fields, value = content_line(line)
+            if fields and fields[0].upper() == "TZID":
+                tzids.append(value)
+        if len(tzids) == 1 and tzids[0]:
+            tzid = re.sub(r"\\([\\,;])", r"\1", tzids[0])
+            zones.setdefault(tzid, {}).setdefault(tuple(uf), block)
+    return zones
+
+
+def used_timezones(feeds, used):
+    by_feed = {code: timezone_blocks(text) for code, text in feeds.items()}
+    for tzid, sources in sorted(used.items()):
+        codes = sorted(sources)
+        matches, missing = {}, []
+        for code in codes:
+            blocks = by_feed[code].get(tzid)
+            if blocks:
+                for unfolded, block in blocks.items():
+                    matches.setdefault(unfolded, block)
+            else:
+                missing.append(code)
+        # A single TZID applies to the whole calendar. Don't guess or borrow
+        # a definition if any source using this ID is missing it or disagrees.
+        if missing:
+            print(f"warn: missing VTIMEZONE for {tzid!r} in {', '.join(missing)}; leaving undefined", file=sys.stderr)
+        if len(matches) > 1:
+            defined_in = ', '.join(code for code in codes if code not in missing)
+            print(f"warn: conflicting VTIMEZONE for {tzid!r} in {defined_in}; leaving undefined", file=sys.stderr)
+        if not missing and len(matches) == 1:
+            yield from next(iter(matches.values()))
 
 
 def prop(uf, name):
@@ -154,9 +223,10 @@ def main():
         print(f"ERROR: feeds failed {failed}; aborting without overwriting.", file=sys.stderr)
         sys.exit(1)
 
-    seen, kept, allow = set(), [], [v.lower() for v in VENUE_ALLOWLIST]
+    seen, kept, used_zones = set(), [], {}
+    allow = [v.lower() for v in VENUE_ALLOWLIST]
     for c in SUBFIELDS:
-        for b in vevents(feeds[c]):
+        for b in components(feeds[c], "VEVENT"):
             uf = unfold(b)
             d, uline = date_of(uf), prop(uf, "UID")
             if not (d and d >= CUTOFF and uline and uline not in seen):
@@ -166,6 +236,8 @@ def main():
                 continue
             seen.add(uline)
             kept.append((d, transform(b, ccf_rank(uf))))
+            for tzid in event_tzids(uf):
+                used_zones.setdefault(tzid, set()).add(c)
 
     for m in MANUAL_EVENTS:
         if m["date"] >= CUTOFF:
@@ -177,6 +249,7 @@ def main():
            "X-WR-CALDESC:ccfddl CS paper deadlines (SE/CT/SC/DB/NW/AI/CG), upcoming, CCF-tagged, D-7/D-1. non-CCF manual.",
            "X-WR-TIMEZONE:Asia/Seoul", "REFRESH-INTERVAL;VALUE=DURATION:PT12H", "X-PUBLISHED-TTL:PT12H"]
     out = hdr[:]
+    out += used_timezones(feeds, used_zones)
     for _, ev in kept:
         out += ev
     out.append("END:VCALENDAR")
